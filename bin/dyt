@@ -1,0 +1,875 @@
+#!/usr/bin/env bash
+#
+# dyt — pick episodes from a playlist with fzf; everything else is left to yt-dlp.
+#
+# Design: this script only lists episodes, lets you select some, and turns the
+# selection into --playlist-items. Output dir, format, container, proxy, cookies,
+# archive, rate limits... all come from yt-dlp's own config:
+#   ~/.config/yt-dlp/config
+#
+# Dependencies: yt-dlp, fzf, jq
+#
+set -uo pipefail
+
+VERSION="0.2.0"
+# Resolve the real script path (it is usually symlinked into ~/.local/bin).
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *) SELF="$(cd "$(dirname "$SELF")" && pwd)/$LINK" ;;
+  esac
+done
+EXAMPLE_CONF="$(cd "$(dirname "$SELF")/.." && pwd)/yt-dlp.example.conf"
+YTDLP_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/yt-dlp/config"
+
+if [ -t 1 ] && [ "${NO_COLOR:-}" = "" ]; then
+  C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_0=$'\033[0m'
+else
+  C_DIM=""; C_B=""; C_G=""; C_Y=""; C_R=""; C_0=""
+fi
+info() { printf '%s\n' "${C_G}▸${C_0} $*" >&2; }
+warn() { printf '%s\n' "${C_Y}!${C_0} $*" >&2; }
+die()  { printf '%s\n' "${C_R}✗${C_0} $*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+${C_B}dyt $VERSION${C_0} — select playlist episodes with fzf; yt-dlp does the rest
+
+Usage:
+  dyt <URL> [options] [-- <extra yt-dlp args>]
+
+  dyt <URL>                     list episodes, multi-select with fzf
+  dyt <URL> --list              list episodes only
+  dyt <URL> --all               download the whole playlist
+  dyt <URL> --range 1-5,8       download specific episodes
+  dyt <URL> --single            download the current video only (ignore list=)
+  dyt <URL> -n                  print the final command only
+
+  dyt serve [DIR]               run in foreground (Ctrl-C to stop)
+  dyt serve start [DIR]         run in background; same -p/--bind/--no-beacon options
+  dyt serve stop | status       stop / inspect the background instance
+  dyt serve restart [DIR]       stop then start again
+  dyt thumbs [DIR]              fetch missing cover images for downloaded videos
+  dyt init                      generate ~/.config/yt-dlp/config
+  dyt doctor                    check dependencies and config
+
+Options:
+  -l, --list            list episodes, no download
+  -a, --all             skip selection, download the whole playlist
+  -r, --range <SPEC>    e.g. 1-5,8,10
+      --single          ignore list= and download the current video only
+      --cookies-file <f>  use a manually exported cookies.txt (Netscape format)
+  -j, --jobs <N>        download N episodes in parallel (default ${JOBS}, 1 = serial)
+      --refresh         ignore the cached playlist and re-fetch it
+      --no-cache        do not read or write the playlist cache
+  -n, --dry-run         print the yt-dlp command only
+  -h, --help            show this help
+  -V, --version         show version
+
+  Args after -- are passed to yt-dlp verbatim, e.g.:
+     dyt <URL> -- -f "bv*[height<=720]+ba/b" -P /Volumes/SSD/Anime
+
+Config (output dir, format, proxy, cookies, ...):
+  $YTDLP_CONFIG
+  initialize: dyt init
+
+Cookies (for content that requires login):
+  --cookies-file <f> or DYT_COOKIES_FILE=<f>
+  auto-loaded default: $AUTO_COOKIES
+
+EOF
+}
+
+# ---------------------------------------------------------------- args
+URL=""; MODE="ask"; RANGE_SPEC=""; DRY_RUN=0
+JOBS="${DYT_JOBS:-3}"
+COOKIES_FILE="${DYT_COOKIES_FILE:-}"
+AUTO_COOKIES="$HOME/.config/down-youtube/cookies.txt"
+EXTRA_ARGS=()
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/dyt"
+CACHE_TTL="${DYT_CACHE_TTL:-600}"
+REFRESH=0
+NO_CACHE=0
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    # Accept --opt=value: split it and re-enter the loop.
+    case "$1" in
+      --*=*)
+        local _opt="${1%%=*}" _val="${1#*=}"
+        shift
+        set -- "$_opt" "$_val" "$@"
+        continue
+        ;;
+    esac
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      -V|--version) echo "$VERSION"; exit 0 ;;
+      -l|--list) MODE="list"; shift ;;
+      -a|--all) MODE="all"; shift ;;
+      -r|--range) RANGE_SPEC="${2:-}"; MODE="range"; shift 2 ;;
+      --single) MODE="single"; shift ;;
+      --cookies-file) COOKIES_FILE="${2:-}"; shift 2 ;;
+      -j|--jobs) JOBS="${2:-3}"; shift 2 ;;
+      --refresh) REFRESH=1; shift ;;
+      --no-cache) NO_CACHE=1; shift ;;
+      -n|--dry-run) DRY_RUN=1; shift ;;
+      --) shift; EXTRA_ARGS=( "$@" ); break ;;
+      -*) die "unknown option: $1 (see dyt --help)" ;;
+      *) URL="$1"; shift ;;
+    esac
+  done
+
+  # The shell does not expand ~ inside --opt=~/path, so do it here.
+  case "$COOKIES_FILE" in
+    "~/"*) COOKIES_FILE="$HOME/${COOKIES_FILE#"~/"}" ;;
+    "~") COOKIES_FILE="$HOME" ;;
+  esac
+  case "$JOBS" in
+    ''|*[!0-9]*) die "--jobs expects a positive integer (got: ${JOBS})" ;;
+  esac
+  [ "$JOBS" -ge 1 ] || die "--jobs must be >= 1"
+}
+
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+
+# ---------------------------------------------------------------- cache / archive
+cache_key() {
+  local list_id
+  list_id="$(printf '%s' "$1" | sed -n 's/.*[?&]list=\([^&?#]*\).*/\1/p')"
+  if [ -n "$list_id" ]; then
+    printf 'list-%s' "$list_id"
+  else
+    printf 'url-%s' "$(printf '%s' "$1" | shasum | cut -c1-16)"
+  fi
+}
+
+fmt_age() {
+  local s="${1:-0}"
+  if [ "$s" -lt 60 ]; then printf '%ss' "$s"
+  elif [ "$s" -lt 3600 ]; then printf '%sm' "$((s / 60))"
+  else printf '%sh' "$((s / 3600))"
+  fi
+}
+
+# yt-dlp's download archive, read from its config (fallback: dyt's default path).
+archive_file() {
+  if [ -n "${DYT_ARCHIVE:-}" ]; then
+    printf '%s' "$DYT_ARCHIVE"
+    return
+  fi
+  local p=""
+  if [ -f "$YTDLP_CONFIG" ]; then
+    p="$(grep -E '^[[:space:]]*--download-archive([= ])' "$YTDLP_CONFIG" 2>/dev/null | tail -1 \
+      | sed -E 's/^[[:space:]]*--download-archive[= ]+//; s/^"//; s/"[[:space:]]*$//; s/[[:space:]]+$//')"
+  fi
+  case "$p" in
+    "") p="$HOME/.local/share/down-youtube/archive.txt" ;;
+    "~/"*) p="$HOME/${p#"~/"}" ;;
+  esac
+  printf '%s' "$p"
+}
+
+# Manually provided cookies.txt: validate only. No browser access, nothing cached.
+validate_cookies() {
+  local f="$1"
+  [ -f "$f" ] || die "cookies file not found: $f"
+  head -1 "$f" | grep -qi "Netscape" || warn "header is not Netscape format; yt-dlp may fail to parse it"
+  local perm; perm="$(stat -f '%Lp' "$f" 2>/dev/null || echo '?')"
+  [ "$perm" = "600" ] || warn "permissions are ${perm}; run: chmod 600 $f"
+  grep -q "youtube\.com" "$f" || die "no youtube.com cookie in the file (export while on youtube.com)"
+  if ! awk -F'\t' '$6=="SID" || $6=="__Secure-1PSID" || $6=="__Secure-3PSID" {found=1} END{exit !found}' "$f"; then
+    warn "no login credential (SID / __Secure-*PSID): guest-only cookie, still triggers the bot check"
+  fi
+}
+
+# Where yt-dlp actually writes files: -P from its config, else dirname of -o.
+# DYT_DOWNLOAD_DIR overrides it (useful for custom layouts or testing).
+download_root() {
+  if [ -n "${DYT_DOWNLOAD_DIR:-}" ]; then
+    printf '%s' "$DYT_DOWNLOAD_DIR"
+    return
+  fi
+  local p="" o=""
+  if [ -f "$YTDLP_CONFIG" ]; then
+    p="$(grep -E '^[[:space:]]*(-P|--paths)([= ])' "$YTDLP_CONFIG" 2>/dev/null | tail -1 \
+      | sed -E 's/^[[:space:]]*(-P|--paths)[= ]+//; s/^"//; s/"[[:space:]]*$//; s/[[:space:]]+$//')"
+    o="$(grep -E '^[[:space:]]*(-o|--output)([= ])' "$YTDLP_CONFIG" 2>/dev/null | tail -1 \
+      | sed -E 's/^[[:space:]]*(-o|--output)[= ]+//; s/^"//; s/"[[:space:]]*$//; s/[[:space:]]+$//')"
+  fi
+  case "$p" in
+    home:*) p="${p#home:}" ;;
+    temp:*) p="" ;;
+    *:*) p="" ;;
+  esac
+  if [ -z "$p" ]; then
+    case "$o" in
+      /*) p="$(dirname "$o")" ;;
+      *) p="$PWD" ;;
+    esac
+  fi
+  case "$p" in "~/"*) p="$HOME/${p#"~/"}" ;; esac
+  printf '%s' "$p"
+}
+
+# Collect video IDs from filenames like "... [dQw4w9WgXcQ].mp4".
+find_videos() {
+  find "$1" -maxdepth 4 -type f \
+    \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.m4v' \
+       -o -iname '*.mov' -o -iname '*.ts' -o -iname '*.flv' \) -print 2>/dev/null
+}
+
+scan_downloaded_files() {
+  local root="$1" out="$2"
+  : >"$out"
+  [ -d "$root" ] || return 0
+  find_videos "$root" \
+    | sed -nE 's/.*\[([A-Za-z0-9_-]{11})\]\.[A-Za-z0-9]+$/\1/p' \
+    | sort -u >"$out"
+}
+
+# ---------------------------------------------------------------- helpers
+fmt_dur() {
+  awk -v s="${1:-0}" 'BEGIN{
+    if (s+0 <= 0) { print "  --:--"; exit }
+    h = int(s/3600); m = int((s%3600)/60); sec = int(s%60);
+    if (h > 0) printf "%2d:%02d:%02d", h, m, sec; else printf "  %02d:%02d", m, sec
+  }'
+}
+
+print_cmd() {
+  printf '%s$%s' "$C_DIM" "$C_0"
+  local a
+  for a in "$@"; do
+    case "$a" in
+      *" "*|*"%"*|*"'"*) printf " '%s'" "$a" ;;
+      *) printf " %s" "$a" ;;
+    esac
+  done
+  printf '\n'
+}
+
+# Current episode: match v=<video id> first, then fall back to index=<n>.
+current_pos() {
+  local tsv="$1" vid="$2" idx="$3"
+  if [ -n "$vid" ]; then
+    local p
+    p="$(awk -F'\t' -v id="$vid" '$2 == id { print NR; exit }' "$tsv")"
+    [ -n "$p" ] && { printf '%s' "$p"; return; }
+  fi
+  case "$idx" in
+    ''|*[!0-9]*) return 1 ;;
+    *) printf '%s' "$idx" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- subcommands
+cmd_init() {
+  if [ -f "$YTDLP_CONFIG" ]; then
+    info "already exists, not overwriting: $YTDLP_CONFIG"
+  else
+    mkdir -p "$(dirname "$YTDLP_CONFIG")"
+    sed "s|/Users/CHANGE_ME/Movies/YouTube|$HOME/Movies/YouTube|" "$EXAMPLE_CONF" >"$YTDLP_CONFIG"
+    info "generated: $YTDLP_CONFIG"
+  fi
+  printf 'Output directory and other options live in that file; edits apply immediately.\n'
+}
+
+cmd_doctor() {
+  printf '%s\n' "${C_B}dyt doctor${C_0}"
+  local c ver
+  for c in yt-dlp fzf jq; do
+    if command -v "$c" >/dev/null 2>&1; then
+      case "$c" in
+        jq) ver="$(jq --version)" ;;
+        *) ver="$("$c" --version 2>&1 | head -1)" ;;
+      esac
+      printf '  %s %-7s %s\n' "${C_G}✓${C_0}" "$c" "$ver"
+    else
+      printf '  %s %-7s not installed\n' "${C_R}✗${C_0}" "$c"
+    fi
+  done
+  if [ -f "$YTDLP_CONFIG" ]; then
+    printf '  %s yt-dlp config: %s\n' "${C_G}✓${C_0}" "$YTDLP_CONFIG"
+    grep -E '^\s*(-P|-o|--output|--proxy|--cookies)\b' "$YTDLP_CONFIG" 2>/dev/null | sed 's/^/      /'
+  else
+    printf '  %s no yt-dlp config; files land in the current dir (run dyt init)\n' "${C_Y}!${C_0}"
+  fi
+
+  local dl_root; dl_root="$(download_root)"
+  if [ -d "$dl_root" ]; then
+    local nv; nv="$(find_videos "$dl_root" | wc -l | tr -d ' ')"
+    printf '  %s download dir: %s (%s videos on disk)\n' "${C_G}✓${C_0}" "$dl_root" "$nv"
+  else
+    printf '  %s download dir not found: %s\n' "${C_Y}!${C_0}" "$dl_root"
+  fi
+
+  local ck="${COOKIES_FILE:-}"
+  [ -z "$ck" ] && [ -f "$AUTO_COOKIES" ] && ck="$AUTO_COOKIES"
+  if [ -n "$ck" ] && [ -f "$ck" ]; then
+    local login="guest"
+    awk -F'\t' '$6=="SID" || $6=="__Secure-1PSID" || $6=="__Secure-3PSID" {f=1} END{exit !f}' "$ck" && login="logged in"
+    printf '  %s cookie: %s (%s)\n' "${C_G}✓${C_0}" "$ck" "$login"
+  else
+    printf '  %s no cookie configured (restricted content fails with the bot check)\n' "${C_Y}!${C_0}"
+    printf '      drop one at %s to enable it automatically\n' "$AUTO_COOKIES"
+  fi
+}
+
+# ---------------------------------------------------------------- main flow
+select_with_fzf() {
+  local display="$1" total="$2" pl_title="$3" start_pos="$4" on_disk="${5:-0}" arch_only="${6:-0}"
+
+  need_cmd fzf
+  if [ ! -t 2 ]; then
+    die "not an interactive terminal; use --all / --range 1-5 / --list"
+  fi
+
+  local bind_opts=()
+  [ -n "$start_pos" ] && bind_opts=( --bind "start:pos($start_pos)" )
+
+  local header="$pl_title  ($total episodes · $on_disk on disk"
+  [ "$arch_only" -gt 0 ] && header="$header · $arch_only archive-only"
+  header="$header)"
+  [ -n "$start_pos" ] && header="$header · current: episode $start_pos"
+
+  fzf --delimiter=$'\t' --with-nth=1,2,3 \
+      --multi --reverse --height=90% --border=rounded \
+      ${bind_opts[@]+"${bind_opts[@]}"} \
+      --prompt="episode> " \
+      --header="$header"$'\n'"Tab select (✓) · Shift-Tab toggle · Enter confirm · ctrl-a all · ctrl-c cancel" \
+      --header-first \
+      --bind 'tab:toggle+down,btab:toggle+up,ctrl-a:select-all,ctrl-d:deselect-all' \
+      --pointer='▶' --marker='✓' \
+      <"$display"
+}
+
+# Expand "1-5,8" into individual episode numbers.
+expand_positions() {
+  printf '%s\n' "$1" | tr ',' '\n' | while IFS= read -r item; do
+    case "$item" in
+      *-*) seq "${item%-*}" "${item#*-}" ;;
+      ''|*[!0-9]*) ;;
+      *) printf '%s\n' "$item" ;;
+    esac
+  done | sort -n | uniq
+}
+
+# Parallel download: at most $JOBS yt-dlp processes per batch, one episode each,
+# log lines prefixed with [episode].
+run_parallel() {
+  local positions="$1" total="$2"
+  local list
+  if [ -n "$positions" ]; then
+    list="$(expand_positions "$positions")"
+  else
+    list="$(seq 1 "$total")"
+  fi
+  local n; n="$(printf '%s\n' "$list" | grep -c .)"
+  info "downloading ${n} episodes, ${JOBS} at a time"
+
+  local failed="" batch i pids pid k
+  set -- $list
+  while [ $# -gt 0 ]; do
+    batch=""; k=0
+    while [ "$k" -lt "$JOBS" ] && [ $# -gt 0 ]; do
+      batch="$batch $1"; shift; k=$((k + 1))
+    done
+
+    pids=""
+    for i in $batch; do
+      (
+        "${yt[@]}" --newline -I "$i" "$URL" 2>&1 \
+          | awk -v p="[$i] " '{ print p $0; fflush() }'
+        echo $? >"$TMP_DIR/rc.$i"
+      ) &
+      pids="$pids $!"
+    done
+    for pid in $pids; do wait "$pid"; done
+    for i in $batch; do
+      [ "$(cat "$TMP_DIR/rc.$i" 2>/dev/null)" = "0" ] || failed="$failed $i"
+    done
+  done
+
+  if [ -n "$failed" ]; then
+    warn "failed episodes:${failed} (scroll up for the [n] prefixed logs)"
+    return 1
+  fi
+  return 0
+}
+
+bot_hint() {
+  if [ -z "$COOKIES_FILE" ]; then
+    warn "if the error is \"Sign in to confirm you're not a bot\", this content needs a login:"
+    warn "  1) log in at youtube.com and export with 'Get cookies.txt LOCALLY'"
+    warn "  2) save it to ${AUTO_COOKIES} (auto-loaded), or: dyt <URL> --cookies-file <file>"
+  else
+    warn "if the error is \"Sign in to confirm you're not a bot\": the cookie may be stale, or the exit IP is flagged"
+    warn "  re-export the cookie, or switch to another proxy node"
+  fi
+}
+
+# ---------------------------------------------------------------- serve
+SERVE_STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dyt"
+SERVE_PID="$SERVE_STATE_DIR/serve.pid"
+SERVE_META="$SERVE_STATE_DIR/serve.meta"
+SERVE_LOG="$SERVE_STATE_DIR/serve.log"
+
+serve_pid_value() { [ -f "$SERVE_PID" ] && cat "$SERVE_PID" 2>/dev/null; }
+
+serve_is_running() { [ -n "$(serve_pids)" ]; }
+
+# Every running instance of this tool (tracked pid + any untracked leftovers).
+serve_pids() {
+  {
+    local p; p="$(serve_pid_value)"
+    # only trust the pid file if that pid is really our server (guards pid reuse)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
+        && ps -p "$p" -o command= 2>/dev/null | grep -q "lan_media.py"; then
+      printf '%s\n' "$p"
+    fi
+    pgrep -f "serve/lan_media.py" 2>/dev/null
+  } | sort -u
+}
+
+# Port a pid is listening on (falls back to the meta file / 8765).
+serve_port_for_pid() {
+  local pid="$1" port=""
+  if command -v lsof >/dev/null 2>&1; then
+    port="$(lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null \
+      | awk 'NR>1 { n=split($9, a, ":"); print a[n]; exit }')"
+  fi
+  if [ -z "$port" ]; then
+    port=8765
+    # shellcheck disable=SC1090
+    [ -f "$SERVE_META" ] && . "$SERVE_META"
+  fi
+  printf '%s' "$port"
+}
+
+serve_port_of() {
+  local port=8765 prev=""
+  local a
+  for a in "$@"; do
+    case "$prev" in -p|--port) port="$a" ;; esac
+    case "$a" in --port=*) port="${a#--port=}" ;; esac
+    prev="$a"
+  done
+  printf '%s' "$port"
+}
+
+serve_run() {
+  need_cmd python3
+  mkdir -p "$SERVE_STATE_DIR"
+  echo $$ >"$SERVE_PID"
+  printf 'port=%s\n' "$(serve_port_of "$@")" >"$SERVE_META"
+  exec python3 -u "$(cd "$(dirname "$SELF")/.." && pwd)/serve/lan_media.py" "$@"
+}
+
+serve_start() {
+  need_cmd python3
+  local existing; existing="$(serve_pids | head -1)"
+  if [ -n "$existing" ]; then
+    if [ ! -f "$SERVE_PID" ]; then
+      printf '%s\n' "$existing" >"$SERVE_PID"
+      info "adopted untracked instance (pid $existing)"
+    fi
+    info "already running (pid $existing)"
+    serve_status
+    return $?
+  fi
+  local port; port="$(serve_port_of "$@")"
+  mkdir -p "$SERVE_STATE_DIR"
+  : >"$SERVE_LOG"
+  nohup python3 -u "$(cd "$(dirname "$SELF")/.." && pwd)/serve/lan_media.py" "$@" \
+    >>"$SERVE_LOG" 2>&1 &
+  local pid=$!
+  echo "$pid" >"$SERVE_PID"
+  printf 'port=%s\n' "$port" >"$SERVE_META"
+  sleep 0.8
+  if ! kill -0 "$pid" 2>/dev/null; then
+    warn "failed to start; log: $SERVE_LOG"
+    tail -5 "$SERVE_LOG" >&2
+    rm -f "$SERVE_PID" "$SERVE_META"
+    return 1
+  fi
+  info "started (pid $pid)"
+  grep -E '^(root|tv|local):' "$SERVE_LOG" | sed 's/^/  /'
+}
+
+serve_stop() {
+  local pids; pids="$(serve_pids)"
+  if [ -z "$pids" ]; then
+    info "not running"
+    rm -f "$SERVE_PID" "$SERVE_META"
+    return 0
+  fi
+  local p
+  for p in $pids; do kill "$p" 2>/dev/null; done
+  local i=0 alive=""
+  while [ "$i" -lt 25 ]; do
+    alive=""
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    [ -z "$alive" ] && break
+    sleep 0.2
+    i=$((i + 1))
+  done
+  for p in $alive; do kill -9 "$p" 2>/dev/null; done
+  rm -f "$SERVE_PID" "$SERVE_META"
+  info "stopped (pid$(printf ' %s' $pids))"
+}
+
+serve_status() {
+  local pids; pids="$(serve_pids)"
+  if [ -z "$pids" ]; then
+    rm -f "$SERVE_PID" "$SERVE_META"
+    info "not running"
+    return 1
+  fi
+  local first; first="$(printf '%s\n' "$pids" | head -1)"
+  if [ ! -f "$SERVE_PID" ]; then
+    printf '%s\n' "$first" >"$SERVE_PID"
+    info "adopted untracked instance (pid $first)"
+  fi
+  local p port code
+  for p in $pids; do
+    port="$(serve_port_for_pid "$p")"
+    printf 'pid:     %s\n' "$p"
+    printf 'port:    %s\n' "$port"
+    if command -v curl >/dev/null 2>&1; then
+      code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+        "http://127.0.0.1:${port}/api/library" 2>/dev/null || echo 000)"
+      printf 'library: HTTP %s\n' "$code"
+    fi
+  done
+  printf 'log:     %s\n' "$SERVE_LOG"
+}
+
+cmd_serve() {
+  local action="run"
+  case "${1:-}" in
+    start|stop|status|restart) action="$1"; shift ;;
+  esac
+  case "$action" in
+    start) serve_start "$@" ;;
+    stop) serve_stop ;;
+    status) serve_status ;;
+    restart) serve_stop; serve_start "$@" ;;
+    run) serve_run "$@" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- thumbs
+# Proxy configured for yt-dlp (used by the public thumbnail fallback).
+config_proxy() {
+  [ -f "$YTDLP_CONFIG" ] || return 0
+  grep -E '^[[:space:]]*--proxy([= ])' "$YTDLP_CONFIG" 2>/dev/null | tail -1 \
+    | sed -E 's/^[[:space:]]*--proxy[= ]+//; s/^"//; s/"[[:space:]]*$//; s/[[:space:]]+$//'
+}
+
+# Public YouTube CDN thumbnail, no auth needed (used when yt-dlp is blocked).
+fetch_thumb_cdn() {
+  local id="$1" dest="$2" proxy url
+  proxy="$(config_proxy)"
+  for url in "https://i.ytimg.com/vi/$id/maxresdefault.jpg" \
+             "https://i.ytimg.com/vi/$id/hqdefault.jpg"; do
+    if curl -fsSL --max-time 20 ${proxy:+-x "$proxy"} -o "$dest.tmp" "$url" 2>/dev/null; then
+      mv "$dest.tmp" "$dest"
+      return 0
+    fi
+  done
+  rm -f "$dest.tmp"
+  return 1
+}
+
+cmd_thumbs() {
+  need_cmd yt-dlp
+  local root=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cookies-file) COOKIES_FILE="${2:-}"; shift 2 ;;
+      --cookies-file=*) COOKIES_FILE="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) root="$1"; shift ;;
+    esac
+  done
+  case "$COOKIES_FILE" in
+    "~/"*) COOKIES_FILE="$HOME/${COOKIES_FILE#"~/"}" ;;
+  esac
+  [ -n "$root" ] || root="$(download_root)"
+  case "$root" in "~/"*) root="$HOME/${root#"~/"}" ;; esac
+  [ -d "$root" ] || die "download dir not found: $root"
+
+  if [ -z "$COOKIES_FILE" ] && [ -f "$AUTO_COOKIES" ]; then
+    COOKIES_FILE="$AUTO_COOKIES"
+  fi
+  local ck=()
+  [ -n "$COOKIES_FILE" ] && ck=( --cookies "$COOKIES_FILE" )
+
+  info "scanning covers under: $root"
+  local n=0 ok=0 bad=0
+  while IFS= read -r f; do
+    local id base
+    id="$(printf '%s' "$f" | sed -nE 's/.*\[([A-Za-z0-9_-]{11})\]\.[A-Za-z0-9]+$/\1/p')"
+    [ -n "$id" ] || continue
+    base="${f%.*}"
+    if [ -f "$base.jpg" ] || [ -f "$base.jpeg" ] || [ -f "$base.png" ] || [ -f "$base.webp" ]; then
+      continue
+    fi
+    n=$((n + 1))
+    info "[$n] $(basename "$base")"
+    if yt-dlp --no-warnings --skip-download --no-download-archive \
+        ${ck[@]+"${ck[@]}"} \
+        --write-thumbnail --convert-thumbnails jpg \
+        -o "$base.%(ext)s" "https://www.youtube.com/watch?v=$id"; then
+      ok=$((ok + 1))
+    elif fetch_thumb_cdn "$id" "$base.jpg"; then
+      info "  yt-dlp blocked; used i.ytimg.com instead"
+      ok=$((ok + 1))
+    else
+      warn "failed: $id"
+      bad=$((bad + 1))
+    fi
+  done < <(find_videos "$root")
+
+  if [ "$n" -eq 0 ]; then
+    info "all videos already have covers"
+  else
+    printf 'covers fetched: %s, failed: %s\n' "$ok" "$bad"
+  fi
+  [ "$bad" -eq 0 ]
+}
+
+main() {
+  case "${1:-}" in
+    serve)
+      shift
+      cmd_serve "$@"
+      exit $?
+      ;;
+    init) cmd_init; exit $? ;;
+    thumbs)
+      shift
+      cmd_thumbs "$@"
+      exit $?
+      ;;
+    doctor) cmd_doctor; exit $? ;;
+    -h|--help|"") usage; exit 0 ;;
+  esac
+
+  parse_args "$@"
+  [ -n "$URL" ] || { usage; exit 1; }
+  need_cmd yt-dlp; need_cmd jq
+
+  # Manual cookie: --cookies-file > DYT_COOKIES_FILE > default location.
+  if [ -z "$COOKIES_FILE" ] && [ -f "$AUTO_COOKIES" ]; then
+    COOKIES_FILE="$AUTO_COOKIES"
+    info "using cookie: $COOKIES_FILE"
+  fi
+  local ck=()
+  if [ -n "$COOKIES_FILE" ]; then
+    validate_cookies "$COOKIES_FILE"
+    ck=( --cookies "$COOKIES_FILE" )
+  fi
+
+  TMP_DIR="$(mktemp -d -t dyt)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+
+  local yt_base=( yt-dlp --no-warnings )
+  yt_base+=( ${ck[@]+"${ck[@]}"} )
+  # Passthrough args apply to the download only; listing uses the bare call so
+  # that flags like --print / -F cannot corrupt the JSON output.
+  local yt=( "${yt_base[@]}" )
+  yt+=( ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} )
+
+  # --single: skip playlist parsing entirely.
+  if [ "$MODE" = "single" ]; then
+    if [ "$DRY_RUN" = 1 ]; then print_cmd "${yt[@]}" --no-playlist "$URL"; exit 0; fi
+    "${yt[@]}" --no-playlist "$URL"
+    local rc=$?
+    [ "$rc" = 0 ] || bot_hint
+    exit "$rc"
+  fi
+
+  info "reading playlist ..."
+  local meta="$TMP_DIR/meta.json"
+  local cache="$CACHE_DIR/$(cache_key "$URL").json"
+  local age
+  if [ "$NO_CACHE" = 0 ] && [ "$REFRESH" = 0 ] && [ -f "$cache" ]; then
+    age=$(( $(date +%s) - $(stat -f %m "$cache" 2>/dev/null || echo 0) ))
+    if [ "$age" -lt "$CACHE_TTL" ]; then
+      cp "$cache" "$meta"
+      info "playlist from cache ($(fmt_age "$age") old; --refresh to update)"
+    fi
+  fi
+
+  if [ ! -s "$meta" ]; then
+    if ! "${yt_base[@]}" --flat-playlist --dump-single-json "$URL" >"$meta.new" 2>"$TMP_DIR/err.log"; then
+      if [ -f "$cache" ]; then
+        warn "fetch failed, using cached playlist: $(tail -1 "$TMP_DIR/err.log")"
+        cp "$cache" "$meta"
+      else
+        warn "$(tail -2 "$TMP_DIR/err.log" | tr '\n' ' ')"
+        die "yt-dlp could not read the playlist (configure proxy/cookies in $YTDLP_CONFIG)"
+      fi
+    else
+      mv "$meta.new" "$meta"
+      if [ "$NO_CACHE" = 0 ]; then
+        mkdir -p "$CACHE_DIR"
+        cp "$meta" "$cache.tmp" && mv "$cache.tmp" "$cache"
+      fi
+    fi
+  fi
+
+  local total pl_title
+  total="$(jq '[(.entries // [])[] | select(.id != null)] | length' "$TMP_DIR/meta.json")"
+  pl_title="$(jq -r '.title // .id // "Playlist"' "$TMP_DIR/meta.json")"
+
+  # Single video: hand it straight to yt-dlp.
+  if [ "$total" -eq 0 ]; then
+    if [ "$DRY_RUN" = 1 ]; then print_cmd "${yt[@]}" "$URL"; exit 0; fi
+    "${yt[@]}" "$URL"
+    local rc=$?
+    [ "$rc" = 0 ] || bot_hint
+    exit "$rc"
+  fi
+
+  # position / duration / title (position == playlist order, same as -I)
+  jq -r '[(.entries // [])[] | select(.id != null)]
+         | to_entries[]
+         | [ (.key + 1),
+             (.value.duration // 0),
+             ((.value.title // "(untitled)") | gsub("[\\t\\n\\r]"; " ")),
+             (.value.id // "") ]
+         | @tsv' "$TMP_DIR/meta.json" >"$TMP_DIR/entries.tsv"
+
+  # Already downloaded? Check the actual files first, then yt-dlp's archive.
+  local arch dl_root
+  arch="$(archive_file)"
+  dl_root="$(download_root)"
+  : >"$TMP_DIR/archived.txt"
+  : >"$TMP_DIR/onfiles.txt"
+  if [ -f "$arch" ]; then
+    awk 'NF >= 2 { print $2 }' "$arch" >"$TMP_DIR/archived.txt" 2>/dev/null || true
+  fi
+  scan_downloaded_files "$dl_root" "$TMP_DIR/onfiles.txt"
+
+  # status: 2 = file on disk, 1 = only in archive (file missing), 0 = not downloaded
+  awk -F'\t' -v OFS='\t' -v arch="$TMP_DIR/archived.txt" -v disk="$TMP_DIR/onfiles.txt" '
+    BEGIN {
+      while ((getline l < arch) > 0) if (l != "") A[l] = 1
+      while ((getline l < disk) > 0) if (l != "") D[l] = 1
+    }
+    { print $0, (D[$4] ? 2 : (A[$4] ? 1 : 0)) }
+  ' "$TMP_DIR/entries.tsv" >"$TMP_DIR/entries.tmp" &&
+    mv "$TMP_DIR/entries.tmp" "$TMP_DIR/entries.tsv"
+
+  local on_disk arch_only
+  on_disk="$(awk -F'\t' '$5 == 2' "$TMP_DIR/entries.tsv" | grep -c .)"
+  arch_only="$(awk -F'\t' '$5 == 1' "$TMP_DIR/entries.tsv" | grep -c .)"
+  awk -F'\t' '$5 == 2 { print $1 }' "$TMP_DIR/entries.tsv" >"$TMP_DIR/diskpos.txt"
+  awk -F'\t' '$5 == 1 { print $1 }' "$TMP_DIR/entries.tsv" >"$TMP_DIR/archpos.txt"
+
+  local cur_vid cur_idx cur_pos=""
+  cur_vid="$(printf '%s' "$URL" | sed -n 's/.*[?&]v=\([^&?#]*\).*/\1/p')"
+  cur_idx="$(printf '%s' "$URL" | sed -n 's/.*[?&]index=\([0-9]*\).*/\1/p')"
+  cur_pos="$(current_pos "$TMP_DIR/entries.tsv" "$cur_vid" "$cur_idx" || true)"
+
+  if [ "$MODE" = "list" ]; then
+    printf '%s%s%s  (%s episodes · %s on disk)\n' "$C_B" "$pl_title" "$C_0" "$total" "$on_disk"
+    [ "$arch_only" -gt 0 ] && printf '%s %s in archive but file missing%s\n' "${C_Y}!${C_0}" "$arch_only" ""
+    while IFS=$'\t' read -r pos dur title id done; do
+      local mark="  " tag="  "
+      [ "$pos" = "${cur_pos:-}" ] && mark="▶ "
+      [ "$done" = 2 ] && tag="✓ "
+      [ "$done" = 1 ] && tag="! "
+      printf '%s%s%2d  %s  %s\n' "$mark" "$tag" "$pos" "$(fmt_dur "$dur")" "$title"
+    done <"$TMP_DIR/entries.tsv"
+    exit 0
+  fi
+
+  local positions="" count="$total"
+  if [ "$MODE" = "all" ]; then
+    positions=""
+  elif [ "$MODE" = "range" ]; then
+    positions="$RANGE_SPEC"
+    count="$(expand_positions "$RANGE_SPEC" | grep -c .)"
+  else
+    local display="$TMP_DIR/display.tsv"
+    while IFS=$'\t' read -r pos dur title id done; do
+      local mark="" tag=""
+      [ "$pos" = "${cur_pos:-}" ] && mark="   <- current"
+      [ "$done" = 2 ] && tag="  ✓"
+      [ "$done" = 1 ] && tag="  !"
+      printf '%02d\t%s\t%s%s%s\n' "$pos" "$(fmt_dur "$dur")" "$title" "$mark" "$tag"
+    done <"$TMP_DIR/entries.tsv" >"$display"
+
+    local picked
+    picked="$(select_with_fzf "$display" "$total" "$pl_title" "$cur_pos" "$on_disk" "$arch_only")" || true
+    [ -n "$picked" ] || { info "cancelled"; exit 0; }
+
+    positions="$(printf '%s\n' "$picked" | awk -F'\t' '{ sub(/^0+/, "", $1); print ($1=="" ? 0 : $1) }' | sort -n | paste -sd, -)"
+    count="$(printf '%s' "$picked" | grep -c .)"
+    [ "$(printf '%s' "$picked" | grep -c .)" = "$total" ] && positions=""
+  fi
+
+  # Resolve the wanted set, then drop episodes whose file is already on disk so
+  # that no yt-dlp task is spawned for them at all.
+  local wanted filtered skipped
+  if [ -n "$positions" ]; then
+    wanted="$(expand_positions "$positions")"
+  else
+    wanted="$(seq 1 "$total")"
+  fi
+  local wanted_n; wanted_n="$(printf '%s\n' "$wanted" | grep -c .)"
+  filtered="$(printf '%s\n' "$wanted" | awk -v f="$TMP_DIR/diskpos.txt" '
+    BEGIN { while ((getline l < f) > 0) if (l != "") done[l] = 1 }
+    $1 != "" && !done[$1]')"
+  skipped=$((wanted_n - $(printf '%s\n' "$filtered" | grep -c .)))
+  if [ "$skipped" -gt 0 ]; then
+    info "skipping ${skipped} episode(s) already on disk"
+  fi
+  if [ -z "$filtered" ]; then
+    info "nothing to download — all selected episodes are already on disk"
+    exit 0
+  fi
+  positions="$(printf '%s\n' "$filtered" | sort -n | paste -sd, -)"
+  count="$(printf '%s\n' "$filtered" | grep -c .)"
+
+  # Archive-only entries (file missing) would be skipped by yt-dlp's archive;
+  # disable it for this run so they are actually fetched again.
+  local force_redownload=0
+  if [ -s "$TMP_DIR/archpos.txt" ]; then
+    force_redownload="$(printf '%s\n' "$filtered" | awk -v f="$TMP_DIR/archpos.txt" '
+      BEGIN { while ((getline l < f) > 0) if (l != "") a[l] = 1 }
+      a[$1] { c++ } END { print c + 0 }')"
+  fi
+  if [ "$force_redownload" -gt 0 ]; then
+    warn "${force_redownload} episode(s) are in the archive but missing on disk; bypassing the archive for this run"
+    yt+=( --no-download-archive )
+  fi
+
+  local iargs=( --playlist-items "$positions" )
+
+  if [ "$DRY_RUN" = 1 ]; then
+    print_cmd "${yt[@]}" ${iargs[@]+"${iargs[@]}"} "$URL"
+    if [ "$JOBS" -gt 1 ] && [ "$count" -gt 1 ]; then
+      info "will download ${count} episodes with ${JOBS} parallel jobs"
+    fi
+    exit 0
+  fi
+
+  local rc=0
+  if [ "$JOBS" -gt 1 ] && [ "$count" -gt 1 ]; then
+    run_parallel "$positions" "$total" || rc=1
+  else
+    "${yt[@]}" ${iargs[@]+"${iargs[@]}"} "$URL"
+    rc=$?
+  fi
+  [ "$rc" = 0 ] || bot_hint
+  exit "$rc"
+}
+
+main "$@"
